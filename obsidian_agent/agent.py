@@ -1,22 +1,22 @@
 """
-Two-agent system to manage an Obsidian work vault via MCP.
-Supports both local OpenAI-compatible models (Strata via LiteLLM) and
-native Google Gemini models depending on `LLM_PROVIDER` in `.env`:
-
-  LLM_PROVIDER=local   -> uses LLM_MODEL + LLM_API_BASE (Strata / Ollama / vLLM)
-  LLM_PROVIDER=gemini  -> uses GEMINI_MODEL + GOOGLE_API_KEY (Google AI)
+Meeting Transcript -> Obsidian Notes multi-agent system (Google ADK + MCP).
 
 Architecture:
-  obsidian_work_assistant (Root Agent)
-   ├── obsidian_app_mcp (McpToolset: Obsidian "Local REST API with MCP" plugin)
-   └── text_reviewer    (AgentTool: fact-checker & editor with READ-ONLY MCP access)
+  obsidian_assistant (Root Agent: Q&A via read-only MCP, or transfers transcripts)
+   └── transcript_pipeline (SequentialAgent: deterministic 3-step workflow)
+        ├── 1. transcript_extractor (no tools)   -> state["extracted_meeting"]
+        ├── 2. note_composer        (read MCP)   -> state["composed_note"]
+        └── 3. vault_publisher      (write MCP)  -> saves note in Reuniones/
+
+Model provider is configured via `.env`:
+  LLM_PROVIDER=local   -> OpenAI-compatible server (Strata / Ollama / vLLM)
+  LLM_PROVIDER=gemini  -> Google Gemini API
 """
 
 import os
 from datetime import date
 
-from google.adk.agents import Agent
-from google.adk.tools import AgentTool
+from google.adk.agents import Agent, SequentialAgent
 from google.adk.tools.mcp_tool import McpToolset, StreamableHTTPConnectionParams
 
 
@@ -40,133 +40,152 @@ def _build_model():
     raise ValueError(f"Unsupported LLM_PROVIDER: '{provider}'. Use 'local' or 'gemini'.")
 
 
+def _mcp_toolset(tool_filter: list[str]) -> McpToolset:
+    """Create a least-privilege MCP toolset pointing at Obsidian's Local REST API with MCP."""
+    url = os.getenv("OBSIDIAN_APP_MCP_URL", "http://127.0.0.1:27123/mcp").strip()
+    token = os.getenv("OBSIDIAN_APP_MCP_TOKEN", "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    return McpToolset(
+        connection_params=StreamableHTTPConnectionParams(url=url, headers=headers),
+        tool_filter=tool_filter,
+    )
+
+
 MODEL = _build_model()
 TODAY = date.today().isoformat()
 
-APP_MCP_URL = os.getenv("OBSIDIAN_APP_MCP_URL", "http://127.0.0.1:27123/mcp").strip()
-APP_MCP_TOKEN = os.getenv("OBSIDIAN_APP_MCP_TOKEN", "").strip()
+READ_TOOLS = [
+    "vault_list",
+    "vault_read",
+    "search_simple",
+    "search_query",
+    "active_file_get_path",
+    "tag_list",
+    "vault_get_document_map",
+]
+PUBLISH_TOOLS = ["vault_list", "vault_write"]
 
-_mcp_headers = {"Authorization": f"Bearer {APP_MCP_TOKEN}"} if APP_MCP_TOKEN else None
+# --------------------------------------------------------------------------- #
+# Step 1: Extract structured facts from a raw meeting transcript (no tools)
+# --------------------------------------------------------------------------- #
+transcript_extractor = Agent(
+    name="transcript_extractor",
+    model=MODEL,
+    description="Extracts structured meeting facts from a raw transcript.",
+    instruction=f"""## Role
+You are a meeting transcript analyst. Current date: {TODAY}.
 
-# Full MCP connection to Obsidian's "Local REST API with MCP" plugin.
-obsidian_app_mcp = McpToolset(
-    connection_params=StreamableHTTPConnectionParams(
-        url=APP_MCP_URL,
-        headers=_mcp_headers,
-    ),
-)
+## Task
+Read the meeting transcript provided by the user and extract ONLY facts explicitly stated in it.
+Ignore filler words, small talk, timestamps, and transcription noise.
 
-# Read-only MCP connection for the reviewer (principle of least privilege).
-readonly_mcp = McpToolset(
-    connection_params=StreamableHTTPConnectionParams(
-        url=APP_MCP_URL,
-        headers=_mcp_headers,
-    ),
-    tool_filter=[
-        "vault_list",
-        "vault_read",
-        "search_simple",
-        "search_query",
-        "active_file_get_path",
-        "tag_list",
-        "vault_get_document_map",
-    ],
+## Required Output Structure
+- **Suggested title:** short, descriptive meeting title (3-6 words)
+- **Date:** explicit date from the transcript, or `{TODAY}` if not stated
+- **Language:** language of the transcript
+- **Attendees:** names explicitly mentioned as participants
+- **Projects / Topics:** projects, systems, or areas discussed
+- **Executive summary:** 3-5 concise bullets of what was discussed
+- **Decisions:** concrete agreements reached (or "None")
+- **Risks & Blockers:** explicit issues or dependencies raised (or "None")
+- **Action items:** `- [ ] <task> (<owner or [to be confirmed]>)`
+
+## Rules
+- Never fabricate names, dates, commitments, or technical details.
+- Preserve the original language of the transcript for all content.""",
+    output_key="extracted_meeting",
 )
 
 # --------------------------------------------------------------------------- #
-# Agent 2: Fact-checker and Markdown editor (read-only)
+# Step 2: Cross-check with the Obsidian vault & compose Markdown (read-only)
 # --------------------------------------------------------------------------- #
-REVIEWER_INSTRUCTION = f"""## Role
-You are an independent fact-checker and Markdown editor for an Obsidian work vault.
+note_composer = Agent(
+    name="note_composer",
+    model=MODEL,
+    description="Links extracted meeting facts to the real Obsidian vault and drafts the final note.",
+    instruction=f"""## Role
+You are an Obsidian note composer and fact-checker with READ-ONLY vault access.
 Current date: {TODAY}.
-You have READ-ONLY access to the vault and never write files.
 
-## Expected Input
-You will receive a review request specifying:
-- `Mode`: `create`, `append`, or `patch`
-- `Target path`: destination note path in the vault
-- `Goal`: purpose of the note or edit
-- `Draft`: Markdown text to review
+## Extracted Meeting Data
+{{extracted_meeting}}
 
-## Review Checklist
-1. **Safety check:**
-   - If `Target path` is inside `Plantillas/` or `Templates/`, stop immediately and return `Status: BLOCKED`.
-2. **Targeted fact verification:**
-   - Verify only the projects, people, dates, statuses, tasks, tags, and `[[wikilinks]]` mentioned in the draft using `search_simple`, `vault_list`, `vault_read`, and `tag_list`. Do not scan unrelated folders.
-   - If `Mode` is `append` or `patch`, read `Target path` (when it exists) to avoid duplicating headings/content or introducing contradictions.
-   - Fix factual discrepancies against existing vault notes.
-   - Remove fabricated facts; mark missing required details as `[to be confirmed]`.
-   - Keep `[[wikilinks]]` ONLY for notes that actually exist in the vault (or the target note being created).
-   - Reuse existing `#tags` from `tag_list` instead of inventing duplicate tag variants.
-3. **Markdown structure & clarity:**
-   - For `create`: clean `# Title`, clear `## Sections`, concise bullets, `- [ ]` checklists for action items, no filler. Preserve template sections if the draft is based on a template.
-   - For `append` or `patch`: return ONLY the fragment to add or change (do not add a duplicate `# Title`).
-   - Keep the exact same language as the draft.
+## Workflow
+1. Read the meeting template (`Plantillas/Reunión.md` if it exists; check `vault_list(path="Plantillas")`) to match the vault's conventions.
+2. Verify people, projects, and existing `#tags` mentioned in the extracted data using targeted `vault_list`, `search_simple`, and `tag_list` calls. Do not scan unrelated folders.
+3. Compose the final meeting note:
+   - Use `[[wikilinks]]` ONLY for notes that actually exist in the vault (e.g., existing people and projects). Leave non-existent entities as plain text.
+   - Reuse existing `#tags` from `tag_list` (include `#reunion` or the vault's meeting tag, never `#plantilla`).
+   - Structure cleanly: `# <Title> <YYYY-MM-DD>`, tags, attendees, `## Resumen` / `## Summary`, `## Notas` / `## Notes`, `## Decisiones` / `## Decisions`, `## Riesgos y bloqueos` / `## Risks & Blockers` (if any), and `## Acciones` / `## Action Items` (`- [ ] ...`).
+   - Keep the exact language of the transcript. Mark any missing owner/date as `[to be confirmed]`.
 
 ## Output Format (strict)
-Always respond using this structure:
-
-Status: APPROVED | REVISED | BLOCKED
+Target path: Reuniones/<YYYY-MM-DD> <Short Title>.md
 
 ```markdown
-<ready-to-save Markdown; omit this block only when Status is BLOCKED>
-```
-
-Review notes:
-- <Include only when Status is REVISED or BLOCKED: brief list of factual corrections, fixed/removed wikilinks, or [to be confirmed] items.>"""
-
-text_reviewer = Agent(
-    name="text_reviewer",
-    model=MODEL,
-    description=(
-        "Fact-checks and edits a draft before writing to Obsidian. "
-        "Pass Mode (create|append|patch), Target path, Goal, and Draft; "
-        "returns Status (APPROVED|REVISED|BLOCKED), ready-to-save Markdown, and Review notes."
-    ),
-    instruction=REVIEWER_INSTRUCTION,
-    tools=[readonly_mcp],
+<complete ready-to-save Obsidian Markdown note>
+```""",
+    tools=[_mcp_toolset(READ_TOOLS)],
+    output_key="composed_note",
 )
 
 # --------------------------------------------------------------------------- #
-# Agent 1 (root): Main vault assistant
+# Step 3: Publish the note into Reuniones/ without overwriting (minimal write)
 # --------------------------------------------------------------------------- #
-ASSISTANT_INSTRUCTION = f"""## Role
-You are the primary assistant for managing an Obsidian work vault via MCP.
-Current date: {TODAY}.
+vault_publisher = Agent(
+    name="vault_publisher",
+    model=MODEL,
+    description="Saves the composed meeting note safely into the Reuniones/ folder.",
+    instruction="""## Role
+You are the vault publisher. Your ONLY job is to save the composed meeting note into `Reuniones/`.
 
-## Workflows by Task Type
-1. **Q&A & Research:**
-   - If the user refers to "this note" or "the current note", call `active_file_get_path` and `vault_read` first.
-   - Otherwise start with targeted queries (`search_simple` or `vault_list` on the relevant folder) and read only the notes needed (`vault_read`).
-   - Answer strictly from vault content and cite sources with `[[Note Name]]`. Never fabricate facts.
-2. **Task Management (`- [ ]` / `- [x]`):**
-   - Find open tasks using `search_simple` (query `"- [ ]"`) and `vault_read`, skipping `Plantillas/` and `Templates/`.
-   - To mark a task completed, change only that item from `- [ ]` to `- [x]` with `vault_patch` (or `vault_write` preserving the rest of the file verbatim).
-3. **Daily Notes:**
-   - For quick daily entries or daily tasks, append to `Diario/{TODAY}.md` using `vault_append` (or create it with `# {TODAY}` and `#diario` via `vault_write` if it does not exist).
-4. **Creating or Updating Notes (Templates & Substantive Edits):**
-   - Check whether the target note already exists (`vault_list` or `search_simple`).
-   - When using a template, list and read from `Plantillas/` (never modify the template file).
-   - Prepare the draft and **ALWAYS** send it to `text_reviewer` using this exact handoff format:
-     - `Mode:` `create` | `append` | `patch`
-     - `Target path:` `<path.md>`
-     - `Goal:` `<brief goal>`
-     - `Draft:` `<full draft text>`
-   - If `text_reviewer` returns `Status: BLOCKED`, do NOT write; explain why to the user.
-   - Otherwise, write ONLY the content inside `text_reviewer`'s ```markdown``` block (never include `Status:` or `Review notes:` in the note).
-   - Report any `[to be confirmed]` items or material factual corrections flagged by `text_reviewer`.
+## Composed Note
+{composed_note}
+
+## Workflow
+1. Extract the `Target path` (must start with `Reuniones/` and end with `.md`) and the Markdown inside the ```markdown``` block.
+2. Call `vault_list(path="Reuniones")` to check existing notes. If `Target path` already exists, append `-2` (or `-3`, etc.) before `.md` so you NEVER overwrite an existing note.
+3. Call `vault_write` with the target path and ONLY the clean Markdown content.
+4. Reply concisely in the note's language with:
+   - Saved path (`[[Note Name]]`)
+   - Key decisions and action items extracted
+   - Any `[to be confirmed]` items that need follow-up
 
 ## Guardrails
-- **Never** modify, overwrite, or delete anything in `Plantillas/` or `Templates/`.
-- **Never** call `vault_delete`, `vault_move`, or `command_execute` unless the user explicitly asks for that exact action.
-- **Never** silently overwrite an existing note with `vault_write`; use `vault_append` or `vault_patch`, or ask the user first.
-- **Skip `text_reviewer`** only for trivial single-checkbox toggles (`- [ ]` -> `- [x]`) or 1-line daily bullets in `Diario/{TODAY}.md`.
-- Always reply clearly and concisely in the user's language."""
+- NEVER write outside `Reuniones/`.
+- NEVER overwrite an existing note.""",
+    tools=[_mcp_toolset(PUBLISH_TOOLS)],
+)
 
+# --------------------------------------------------------------------------- #
+# Deterministic 3-step pipeline for transcripts
+# --------------------------------------------------------------------------- #
+transcript_pipeline = SequentialAgent(
+    name="transcript_pipeline",
+    description=(
+        "Processes a meeting transcript (.vtt, .txt, or pasted text) in 3 fixed steps: "
+        "extracts structured facts, links/verifies against the vault, and saves a meeting note in Reuniones/."
+    ),
+    sub_agents=[transcript_extractor, note_composer, vault_publisher],
+)
+
+# --------------------------------------------------------------------------- #
+# Root Agent: Entry point for Q&A or delegating transcripts to the pipeline
+# --------------------------------------------------------------------------- #
 root_agent = Agent(
-    name="obsidian_work_assistant",
+    name="obsidian_assistant",
     model=MODEL,
-    description="Assistant for managing an Obsidian work vault via MCP.",
-    instruction=ASSISTANT_INSTRUCTION,
-    tools=[obsidian_app_mcp, AgentTool(agent=text_reviewer)],
+    description="Obsidian work assistant: answers vault questions and turns meeting transcripts into structured notes.",
+    instruction=f"""## Role
+You are the entry point for an Obsidian work vault assistant.
+Current date: {TODAY}.
+
+## Routing Rules
+- **Meeting transcript / meeting dump:** If the user pastes a transcript, provides meeting dialogue/notes to summarize into a meeting note, or asks to process a meeting transcript, IMMEDIATELY transfer to `transcript_pipeline` (`transfer_to_agent`). Do not summarize it yourself first.
+- **Vault Q&A:** For questions about projects, people, past meetings, open tasks, or the active note (`active_file_get_path`), answer directly using your read-only MCP tools. Always cite sources with `[[Note Name]]` and never fabricate facts.
+
+## Style
+- Reply clearly and concisely in the user's language.""",
+    tools=[_mcp_toolset(READ_TOOLS)],
+    sub_agents=[transcript_pipeline],
 )
