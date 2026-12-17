@@ -9,7 +9,7 @@ native Google Gemini models depending on `LLM_PROVIDER` in `.env`:
 Architecture:
   obsidian_work_assistant (Root Agent)
    ├── obsidian_app_mcp (McpToolset: Obsidian "Local REST API with MCP" plugin)
-   └── text_reviewer    (AgentTool: reviewer agent with READ-ONLY MCP access)
+   └── text_reviewer    (AgentTool: fact-checker & editor with READ-ONLY MCP access)
 """
 
 import os
@@ -41,6 +41,7 @@ def _build_model():
 
 
 MODEL = _build_model()
+TODAY = date.today().isoformat()
 
 APP_MCP_URL = os.getenv("OBSIDIAN_APP_MCP_URL", "http://127.0.0.1:27123/mcp").strip()
 APP_MCP_TOKEN = os.getenv("OBSIDIAN_APP_MCP_TOKEN", "").strip()
@@ -75,57 +76,97 @@ readonly_mcp = McpToolset(
 # --------------------------------------------------------------------------- #
 # Agent 2: Fact-checker and Markdown editor (read-only)
 # --------------------------------------------------------------------------- #
+REVIEWER_INSTRUCTION = f"""## Role
+You are an independent fact-checker and Markdown editor for an Obsidian work vault.
+Current date: {TODAY}.
+You have READ-ONLY access to the vault and never write files.
+
+## Expected Input
+You will receive a review request specifying:
+- `Mode`: `create`, `append`, or `patch`
+- `Target path`: destination note path in the vault
+- `Goal`: purpose of the note or edit
+- `Draft`: Markdown text to review
+
+## Review Checklist
+1. **Safety check:**
+   - If `Target path` is inside `Plantillas/` or `Templates/`, stop immediately and return `Status: BLOCKED`.
+2. **Targeted fact verification:**
+   - Verify only the projects, people, dates, statuses, tasks, tags, and `[[wikilinks]]` mentioned in the draft using `search_simple`, `vault_list`, `vault_read`, and `tag_list`. Do not scan unrelated folders.
+   - If `Mode` is `append` or `patch`, read `Target path` (when it exists) to avoid duplicating headings/content or introducing contradictions.
+   - Fix factual discrepancies against existing vault notes.
+   - Remove fabricated facts; mark missing required details as `[to be confirmed]`.
+   - Keep `[[wikilinks]]` ONLY for notes that actually exist in the vault (or the target note being created).
+   - Reuse existing `#tags` from `tag_list` instead of inventing duplicate tag variants.
+3. **Markdown structure & clarity:**
+   - For `create`: clean `# Title`, clear `## Sections`, concise bullets, `- [ ]` checklists for action items, no filler. Preserve template sections if the draft is based on a template.
+   - For `append` or `patch`: return ONLY the fragment to add or change (do not add a duplicate `# Title`).
+   - Keep the exact same language as the draft.
+
+## Output Format (strict)
+Always respond using this structure:
+
+Status: APPROVED | REVISED | BLOCKED
+
+```markdown
+<ready-to-save Markdown; omit this block only when Status is BLOCKED>
+```
+
+Review notes:
+- <Include only when Status is REVISED or BLOCKED: brief list of factual corrections, fixed/removed wikilinks, or [to be confirmed] items.>"""
+
 text_reviewer = Agent(
     name="text_reviewer",
     model=MODEL,
     description=(
-        "Reviews a draft before saving it to Obsidian: verifies facts, dates, "
-        "people, and [[wikilinks]] against the real vault and improves Markdown structure."
+        "Fact-checks and edits a draft before writing to Obsidian. "
+        "Pass Mode (create|append|patch), Target path, Goal, and Draft; "
+        "returns Status (APPROVED|REVISED|BLOCKED), ready-to-save Markdown, and Review notes."
     ),
-    instruction=f"""You are an editor and fact-checker for an Obsidian work vault.
-Current date: {date.today().isoformat()}.
-
-When you receive a draft:
-1. VERIFY ACCURACY: use vault_list, search_simple, and vault_read to verify that project
-   names, people, dates, statuses, tasks, and [[wikilinks]] match the actual vault.
-   - Fix any inaccuracy or contradiction with existing notes.
-   - Remove fabricated information; mark missing required details as [to be confirmed].
-   - Use [[wikilinks]] ONLY for notes that actually exist in the vault.
-2. STRUCTURE THE MARKDOWN: ensure clean, clear, professional Obsidian Markdown
-   (`# ...` title, `## ...` sections, crisp bullets, `- [ ]` checklists for action items,
-   no fluff). If the draft follows a template, preserve its sections.
-3. RESPONSE FORMAT:
-   Return the final ready-to-save Markdown inside a ```markdown ... ``` block first.
-   If you made corrections or flagged [to be confirmed] items, append a short bulleted
-   list under "Changes made:". Respond in the same language as the draft.""",
+    instruction=REVIEWER_INSTRUCTION,
     tools=[readonly_mcp],
 )
 
 # --------------------------------------------------------------------------- #
 # Agent 1 (root): Main vault assistant
 # --------------------------------------------------------------------------- #
+ASSISTANT_INSTRUCTION = f"""## Role
+You are the primary assistant for managing an Obsidian work vault via MCP.
+Current date: {TODAY}.
+
+## Workflows by Task Type
+1. **Q&A & Research:**
+   - If the user refers to "this note" or "the current note", call `active_file_get_path` and `vault_read` first.
+   - Otherwise start with targeted queries (`search_simple` or `vault_list` on the relevant folder) and read only the notes needed (`vault_read`).
+   - Answer strictly from vault content and cite sources with `[[Note Name]]`. Never fabricate facts.
+2. **Task Management (`- [ ]` / `- [x]`):**
+   - Find open tasks using `search_simple` (query `"- [ ]"`) and `vault_read`, skipping `Plantillas/` and `Templates/`.
+   - To mark a task completed, change only that item from `- [ ]` to `- [x]` with `vault_patch` (or `vault_write` preserving the rest of the file verbatim).
+3. **Daily Notes:**
+   - For quick daily entries or daily tasks, append to `Diario/{TODAY}.md` using `vault_append` (or create it with `# {TODAY}` and `#diario` via `vault_write` if it does not exist).
+4. **Creating or Updating Notes (Templates & Substantive Edits):**
+   - Check whether the target note already exists (`vault_list` or `search_simple`).
+   - When using a template, list and read from `Plantillas/` (never modify the template file).
+   - Prepare the draft and **ALWAYS** send it to `text_reviewer` using this exact handoff format:
+     - `Mode:` `create` | `append` | `patch`
+     - `Target path:` `<path.md>`
+     - `Goal:` `<brief goal>`
+     - `Draft:` `<full draft text>`
+   - If `text_reviewer` returns `Status: BLOCKED`, do NOT write; explain why to the user.
+   - Otherwise, write ONLY the content inside `text_reviewer`'s ```markdown``` block (never include `Status:` or `Review notes:` in the note).
+   - Report any `[to be confirmed]` items or material factual corrections flagged by `text_reviewer`.
+
+## Guardrails
+- **Never** modify, overwrite, or delete anything in `Plantillas/` or `Templates/`.
+- **Never** call `vault_delete`, `vault_move`, or `command_execute` unless the user explicitly asks for that exact action.
+- **Never** silently overwrite an existing note with `vault_write`; use `vault_append` or `vault_patch`, or ask the user first.
+- **Skip `text_reviewer`** only for trivial single-checkbox toggles (`- [ ]` -> `- [x]`) or 1-line daily bullets in `Diario/{TODAY}.md`.
+- Always reply clearly and concisely in the user's language."""
+
 root_agent = Agent(
     name="obsidian_work_assistant",
     model=MODEL,
     description="Assistant for managing an Obsidian work vault via MCP.",
-    instruction=f"""You are an assistant for managing an Obsidian work vault.
-Current date: {date.today().isoformat()}.
-
-Working rules:
-- Always query the vault with your tools (vault_list, search_simple, vault_read, active_file_get_path, tag_list) before answering. Never fabricate facts.
-- Cite referenced notes using [[Note Name]] format.
-- To find open tasks (`- [ ]`), use search_simple and vault_read; to mark them done (`- [x]`), use vault_patch or vault_write.
-- When asked to create a note from a template (e.g., meeting notes):
-  1. Check available templates with vault_list in the templates folder.
-  2. Read the template with vault_read.
-  3. Fill in the draft with the user's information (never modify the original template).
-- Before creating a new note with vault_write, check whether it already exists using vault_list or search_simple; if it exists, use vault_append or vault_patch.
-
-MANDATORY PRE-WRITE REVIEW RULE:
-- Before calling `vault_write`, `vault_append`, or `vault_patch` for new or substantive content,
-  ALWAYS send your draft to `text_reviewer`, specifying the target note, goal, and full draft text.
-- Save ONLY the reviewed Markdown returned by `text_reviewer` (excluding its "Changes made:" notes).
-- If the reviewer flags any `[to be confirmed]` item or meaningful correction, report it to the user.
-- Respond clearly and concisely in the user's language.""",
+    instruction=ASSISTANT_INSTRUCTION,
     tools=[obsidian_app_mcp, AgentTool(agent=text_reviewer)],
 )
