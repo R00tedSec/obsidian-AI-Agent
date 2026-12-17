@@ -1,0 +1,16 @@
+# docker compose up -d --build                           -> start the agent (http://127.0.0.1:8000)
+# docker compose exec agent python run.py "question"     -> run a prompt printing every MCP call
+# docker compose exec agent adk run obsidian_agent       -> interactive terminal chat
+services:
+  agent:
+    build: .
+    image: obsidian-adk:latest
+    # network_mode: host lets the Linux container reach Obsidian (127.0.0.1:27123)
+    # and Strata (127.0.0.1:8080) without exposing them externally or changing firewall rules.
+    network_mode: host
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Europe/Madrid}
+    restart: unless-stopped
+    stdin_open: true
+    tty: true

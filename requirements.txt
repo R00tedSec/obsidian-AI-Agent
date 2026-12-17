@@ -1,0 +1,5 @@
+google-adk>=2.17
+litellm>=1.70
+mcp>=2.0
+python-dotenv>=1.0
+rich>=13.0
