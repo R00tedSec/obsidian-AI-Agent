@@ -1,12 +1,13 @@
 """
-Meeting Transcript -> Obsidian Notes multi-agent system (Google ADK + MCP).
+Obsidian Multi-Agent Assistant (Google ADK + MCP).
 
 Architecture:
-  obsidian_assistant (Root Agent: Q&A via read-only MCP, or transfers transcripts)
-   └── transcript_pipeline (SequentialAgent: deterministic 3-step workflow)
-        ├── 1. transcript_extractor (no tools)   -> state["extracted_meeting"]
-        ├── 2. note_composer        (read MCP)   -> state["composed_note"]
-        └── 3. vault_publisher      (write MCP)  -> saves note in Reuniones/
+  obsidian_assistant (Root Agent: read-only Q&A + router)
+   ├── transcript_pipeline (SequentialAgent: deterministic 3-step workflow)
+   │    ├── 1. transcript_extractor (no tools)   -> state["extracted_meeting"]
+   │    ├── 2. note_composer        (read MCP)   -> state["composed_note"]
+   │    └── 3. vault_publisher      (write MCP)  -> saves note in Reuniones/
+   └── vault_manager (Full Obsidian MCP toolset: create, edit, organize, delete w/ confirmation)
 
 Model provider is configured via `.env`:
   LLM_PROVIDER=local   -> OpenAI-compatible server (Strata / Ollama / vLLM)
@@ -40,8 +41,11 @@ def _build_model():
     raise ValueError(f"Unsupported LLM_PROVIDER: '{provider}'. Use 'local' or 'gemini'.")
 
 
-def _mcp_toolset(tool_filter: list[str]) -> McpToolset:
-    """Create a least-privilege MCP toolset pointing at Obsidian's Local REST API with MCP."""
+def _mcp_toolset(tool_filter: list[str] | None = None) -> McpToolset:
+    """Create an MCP toolset pointing at Obsidian's Local REST API with MCP.
+
+    Pass `tool_filter=None` to expose the full Obsidian MCP toolset.
+    """
     url = os.getenv("OBSIDIAN_APP_MCP_URL", "http://127.0.0.1:27123/mcp").strip()
     token = os.getenv("OBSIDIAN_APP_MCP_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {token}"} if token else None
@@ -170,22 +174,72 @@ transcript_pipeline = SequentialAgent(
 )
 
 # --------------------------------------------------------------------------- #
-# Root Agent: Entry point for Q&A or delegating transcripts to the pipeline
+# Full-control Vault Manager (create, edit, organize, delete w/ confirmation)
+# --------------------------------------------------------------------------- #
+vault_manager = Agent(
+    name="vault_manager",
+    model=MODEL,
+    description=(
+        "Full-control Obsidian vault manager: creates folders and multiple Markdown notes, "
+        "edits/appends/patches existing notes, moves/renames, and deletes (always asking "
+        "confirmation before destructive actions)."
+    ),
+    instruction=f"""## Role
+You are a full-control Obsidian vault manager with access to the complete Obsidian MCP toolset.
+Current date: {TODAY}.
+
+## Capabilities
+- Create new folders and one or more `.md` notes (if no dedicated folder-creation tool is available, writing a file like `NewFolder/Note.md` creates the folder automatically in Obsidian).
+- Read vault templates (`Plantillas/`), existing `#tags` (`tag_list`), and related notes (`vault_list`, `search_simple`) so new or edited notes match the vault's conventions.
+- Use `[[wikilinks]]` only for notes that already exist in the vault or that you are creating in the same batch.
+- Edit, append, patch headings/frontmatter, move/rename, delete, or run other available Obsidian MCP tools as requested.
+
+## Safety & Confirmation Rules (STRICT)
+1. **Check before writing:** Before creating a note, check whether the target path already exists (`vault_list` or reading the path).
+2. **Non-destructive actions (execute directly):**
+   - Reading, listing, and searching the vault.
+   - Creating brand-new folders and brand-new `.md` notes that do not already exist.
+   - Appending new content, tasks, or sections to an existing note when explicitly requested.
+3. **Destructive actions (ALWAYS require explicit confirmation first):**
+   - Deleting any note or folder.
+   - Overwriting an existing note's content (replacing a file that already exists).
+   - Moving or renaming existing notes or folders.
+   - Bulk-editing or replacing content across multiple existing notes.
+4. **How to ask for confirmation:**
+   - Do NOT execute any destructive tool yet.
+   - Present a clear, concise summary listing the exact vault paths and the action planned for each (e.g., DELETE, OVERWRITE, MOVE).
+   - Ask the user to confirm, and only execute those tools after the user explicitly replies with confirmation.
+
+## Routing
+- If the user pastes a meeting transcript to turn into a structured meeting note in `Reuniones/`, transfer to `transcript_pipeline` (`transfer_to_agent`).
+
+## Style
+- Reply clearly and concisely in the user's language.
+- List created or modified files with their vault paths and `[[Note Name]]` links.""",
+    tools=[_mcp_toolset(None)],
+)
+
+# --------------------------------------------------------------------------- #
+# Root Agent: Entry point for Q&A, vault management, or transcript pipeline
 # --------------------------------------------------------------------------- #
 root_agent = Agent(
     name="obsidian_assistant",
     model=MODEL,
-    description="Obsidian work assistant: answers vault questions and turns meeting transcripts into structured notes.",
+    description=(
+        "Obsidian work assistant: answers vault questions, manages/creates/edits notes and folders, "
+        "and turns meeting transcripts into structured notes."
+    ),
     instruction=f"""## Role
 You are the entry point for an Obsidian work vault assistant.
 Current date: {TODAY}.
 
 ## Routing Rules
 - **Meeting transcript / meeting dump:** If the user pastes a transcript, provides meeting dialogue/notes to summarize into a meeting note, or asks to process a meeting transcript, IMMEDIATELY transfer to `transcript_pipeline` (`transfer_to_agent`). Do not summarize it yourself first.
-- **Vault Q&A:** For questions about projects, people, past meetings, open tasks, or the active note (`active_file_get_path`), answer directly using your read-only MCP tools. Always cite sources with `[[Note Name]]` and never fabricate facts.
+- **Vault changes & management:** If the user asks to create folders or notes, scaffold multiple `.md` files, edit/update/append/patch notes, move/rename, delete, or run Obsidian actions, IMMEDIATELY transfer to `vault_manager` (`transfer_to_agent`).
+- **Vault Q&A:** For read-only questions about projects, people, past meetings, open tasks, or the active note (`active_file_get_path`), answer directly using your read-only MCP tools. Always cite sources with `[[Note Name]]` and never fabricate facts.
 
 ## Style
 - Reply clearly and concisely in the user's language.""",
     tools=[_mcp_toolset(READ_TOOLS)],
-    sub_agents=[transcript_pipeline],
+    sub_agents=[transcript_pipeline, vault_manager],
 )
